@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Säter Manual Input: Accordion FAQ fields
  * Description: Shows link, image, and icon on Manuell inmatning accordion rows (Posts-style FAQ) and renders them on the frontend.
- * Version: 1.3.1
+ * Version: 1.4.0
  * Author: Municipio SE
  * License: MIT
  * Requires PHP: 8.0
@@ -27,6 +27,54 @@ const SATER_MIAF_VIEWS_DIR = __DIR__ . '/views';
 if (is_admin()) {
     add_filter('acf/load_field', 'sater_manualinput_accordion_patch_repeater_sub_fields', 20, 1);
     add_filter('acf/load_field/name=box_icon', 'sater_manualinput_accordion_load_box_icon_choices', 10, 1);
+    add_filter(
+        'acf/fields/select/query/key=' . SATER_MIAF_BOX_ICON_FIELD_KEY,
+        'sater_manualinput_accordion_box_icon_ajax_query',
+        10,
+        2
+    );
+}
+
+/**
+ * AJAX search for box_icon: match on icon name (not the HTML label) and paginate.
+ *
+ * @param array<string, mixed> $shortcut
+ * @param array<string, mixed> $options
+ * @return array<string, mixed>
+ */
+function sater_manualinput_accordion_box_icon_ajax_query($shortcut, $options)
+{
+    if (!function_exists('acf_get_field')) {
+        return $shortcut;
+    }
+
+    $field = acf_get_field(SATER_MIAF_BOX_ICON_FIELD_KEY);
+    $choices = is_array($field['choices'] ?? null) ? $field['choices'] : [];
+    if ($choices === []) {
+        return $shortcut;
+    }
+
+    $search = strtolower(trim(wp_unslash((string) ($options['s'] ?? ''))));
+    $searchAlt = str_replace(' ', '_', $search);
+    $perPage = 50;
+    $page = max(1, (int) ($options['paged'] ?? 1));
+
+    $matches = [];
+    foreach ($choices as $value => $label) {
+        $value = (string) $value;
+        if ($search !== '') {
+            $name = strtolower($value);
+            if (strpos($name, $search) === false && strpos($name, $searchAlt) === false) {
+                continue;
+            }
+        }
+        $matches[] = ['id' => $value, 'text' => (string) $label];
+    }
+
+    return [
+        'results' => array_slice($matches, ($page - 1) * $perPage, $perPage),
+        'more' => count($matches) > $page * $perPage,
+    ];
 }
 
 /**
@@ -212,6 +260,11 @@ function sater_manualinput_accordion_patch_repeater_sub_fields(array $field): ar
     }
 
     if (($field['key'] ?? '') === SATER_MIAF_BOX_ICON_FIELD_KEY || ($field['name'] ?? '') === 'box_icon') {
+        // Load the ~3 500 icon choices via AJAX instead of printing them into every
+        // repeater row (≈1 MB HTML per row made the module editor hang).
+        $field['ui'] = 1;
+        $field['ajax'] = 1;
+
         // Upstream: icon on box/list/card/block only — add Accordion (OR group).
         $field['conditional_logic'] = [
             [
