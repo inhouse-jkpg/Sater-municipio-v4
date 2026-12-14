@@ -18,6 +18,11 @@ const SATER_A11Y_COMPONENT_VIEWS_DIR = __DIR__ . '/views/components';
 const SATER_A11Y_MODULARITY_VIEWS_DIR = __DIR__ . '/views/modularity';
 const SATER_A11Y_ETJANSTER_PAGE_SLUG = 'e-tjanster-och-blanketter';
 const SATER_A11Y_MI_IMAGE_FIELD_KEY = 'field_64ff2355d91bb';
+const SATER_A11Y_MOD_IMAGE_GROUP_KEY = 'group_570770ab8f064';
+const SATER_A11Y_MOD_IMAGE_FIELD_KEY = 'field_570770b8e2e61';
+const SATER_A11Y_MOD_IMAGE_DECORATIVE_FIELD_KEY = 'field_sater_mod_image_decorative';
+const SATER_A11Y_MOD_IMAGE_DECORATIVE_FIELD_NAME = 'sater_mod_image_decorative';
+const SATER_A11Y_DECORATIVE_IMAGE_CONTEXT = 'sater.decorative-image';
 
 add_action('wp_enqueue_scripts', 'sater_a11y_enqueue_assets', 100);
 add_action('template_redirect', 'sater_a11y_ob_start', 1);
@@ -73,6 +78,19 @@ add_filter(
     'sater_a11y_print_accessibility_item_as_button',
     20
 );
+// Municipio\Content\Images::normalizeImages runs at priority 11.
+add_filter('the_content', 'sater_a11y_tag_content_image_alts', 10);
+add_filter('the_content', 'sater_a11y_strip_content_image_alt_refs', 12);
+add_filter('ComponentLibrary/Component/Image/Data', 'sater_a11y_restore_content_image_alt', 5, 1);
+add_action('acf/init', 'sater_a11y_register_decorative_image_field', 20);
+add_filter(
+    'acf/validate_value/key=' . SATER_A11Y_MOD_IMAGE_FIELD_KEY,
+    'sater_a11y_skip_decorative_module_image_alt_validation',
+    20,
+    4
+);
+add_filter('Modularity/Display/mod-image/viewData', 'sater_a11y_flag_decorative_module_image', 5, 1);
+add_filter('ComponentLibrary/Component/Image/Data', 'sater_a11y_mark_decorative_module_image', 6, 1);
 
 /**
  * Whether the button currently being rendered has visible text content.
@@ -388,6 +406,10 @@ function sater_a11y_decorative_card_image_attributes(array|string $attribute): a
 function sater_a11y_decorative_card_image_alt($alt, array $context): ?string
 {
     if (!empty($GLOBALS['sater_a11y_etjanster_page_cards'])) {
+        return '';
+    }
+
+    if (in_array(SATER_A11Y_DECORATIVE_IMAGE_CONTEXT, $context, true)) {
         return '';
     }
 
@@ -912,6 +934,265 @@ function sater_a11y_fix_responsive_images(array $data): array
     // init() will take the else-branch (containerQueryData = null), skip
     // handleImageProcessing(), and render the standard single-<img> template.
     $data['src'] = $src->getUrl();
+
+    return $data;
+}
+
+/*
+ * ---------------------------------------------------------------------------
+ * Alt text for images in the WYSIWYG content.
+ *
+ * Municipio\Content\Images::normalizeImages() re-renders every content image
+ * through the Image component, but for images found in the media library it
+ * never passes the alt attribute along. The result is alt="" on the public
+ * site and a false "Alt text is missing" label for editors, even when the
+ * editor did fill in the alt text.
+ *
+ * Before normalisation we remember each image's alt attribute and add a
+ * reference class (class names are the only thing Municipio forwards to the
+ * component). The Image component Data filter then puts the alt text back.
+ * ---------------------------------------------------------------------------
+ */
+
+const SATER_A11Y_CONTENT_ALT_REF_PREFIX = 'sater-alt-ref-';
+
+/**
+ * Record the alt text of each media library image in the content and tag the
+ * image with a reference class.
+ *
+ * @param mixed $content
+ * @return mixed
+ */
+function sater_a11y_tag_content_image_alts($content)
+{
+    if (!is_string($content) || stripos($content, '<img') === false) {
+        return $content;
+    }
+
+    $tagged = preg_replace_callback(
+        '/<img\b[^>]*>/i',
+        static function (array $match): string {
+            $tag = $match[0];
+
+            if (!preg_match('/(?<![\w-])class\s*=\s*(["\'])([^"\']*)\1/i', $tag, $classMatch, PREG_OFFSET_CAPTURE)) {
+                return $tag;
+            }
+
+            $classValue = $classMatch[2][0];
+            if (!preg_match('/\bwp-image-\d+\b/', $classValue)
+                || str_contains($classValue, SATER_A11Y_CONTENT_ALT_REF_PREFIX)
+            ) {
+                return $tag;
+            }
+
+            $alt = '';
+            if (preg_match('/(?<![\w-])alt\s*=\s*(["\'])(.*?)\1/is', $tag, $altMatch)) {
+                $alt = trim(html_entity_decode($altMatch[2], ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+            }
+
+            $GLOBALS['sater_a11y_content_image_alts'][] = $alt;
+            $ref = array_key_last($GLOBALS['sater_a11y_content_image_alts']);
+
+            $newClass = $classValue . ' ' . SATER_A11Y_CONTENT_ALT_REF_PREFIX . $ref;
+
+            return substr_replace($tag, $newClass, $classMatch[2][1], strlen($classValue));
+        },
+        $content
+    );
+
+    return is_string($tagged) ? $tagged : $content;
+}
+
+/**
+ * Remove reference classes that were not consumed, e.g. when Municipio skips
+ * normalisation (block content, one-page template).
+ *
+ * @param mixed $content
+ * @return mixed
+ */
+function sater_a11y_strip_content_image_alt_refs($content)
+{
+    if (!is_string($content) || !str_contains($content, SATER_A11Y_CONTENT_ALT_REF_PREFIX)) {
+        return $content;
+    }
+
+    $stripped = preg_replace('/\s*' . preg_quote(SATER_A11Y_CONTENT_ALT_REF_PREFIX, '/') . '\d+\b/', '', $content);
+
+    return is_string($stripped) ? $stripped : $content;
+}
+
+/**
+ * Restore the alt text of a normalised content image.
+ *
+ * Order: the alt attribute written in the editor, then the alt text in the
+ * media library. When both are empty the component falls back to the caption
+ * and, failing that, keeps the editor-only "Alt text is missing" flag.
+ *
+ * @param array<string, mixed> $data
+ * @return array<string, mixed>
+ */
+function sater_a11y_restore_content_image_alt(array $data): array
+{
+    $classList = $data['classList'] ?? null;
+    if (!is_array($classList)) {
+        return $data;
+    }
+
+    $ref = null;
+    $attachmentId = 0;
+
+    foreach ($classList as $index => $class) {
+        if (!is_string($class)) {
+            continue;
+        }
+
+        if (str_starts_with($class, SATER_A11Y_CONTENT_ALT_REF_PREFIX)) {
+            $ref = (int) substr($class, strlen(SATER_A11Y_CONTENT_ALT_REF_PREFIX));
+            unset($classList[$index]);
+        } elseif (preg_match('/^wp-image-(\d+)$/', $class, $idMatch)) {
+            $attachmentId = (int) $idMatch[1];
+        }
+    }
+
+    if ($ref === null) {
+        return $data;
+    }
+
+    $data['classList'] = array_values($classList);
+
+    if (!empty($data['alt']) && is_string($data['alt'])) {
+        return $data;
+    }
+
+    $alt = (string) ($GLOBALS['sater_a11y_content_image_alts'][$ref] ?? '');
+
+    if ($alt === '' && $attachmentId > 0) {
+        $alt = trim((string) get_post_meta($attachmentId, '_wp_attachment_image_alt', true));
+    }
+
+    if ($alt !== '') {
+        $data['alt'] = $alt;
+    }
+
+    return $data;
+}
+
+/*
+ * ---------------------------------------------------------------------------
+ * "Dekorativ bild" option for the Bild (mod-image) module.
+ *
+ * Municipio requires a media library alt text for every ACF image field, so
+ * decorative images could not be added. Decorative is a property of where the
+ * image is used, not of the file, so the choice lives on the module: when it
+ * is ticked the alt requirement is skipped, the image renders with alt="" and
+ * the editor-only "Alt text is missing" label is not shown.
+ * ---------------------------------------------------------------------------
+ */
+
+/**
+ * Add the "Dekorativ bild" toggle to the Bild module field group.
+ */
+function sater_a11y_register_decorative_image_field(): void
+{
+    if (!function_exists('acf_add_local_field')) {
+        return;
+    }
+
+    acf_add_local_field([
+        'key'           => SATER_A11Y_MOD_IMAGE_DECORATIVE_FIELD_KEY,
+        'label'         => 'Dekorativ bild',
+        'name'          => SATER_A11Y_MOD_IMAGE_DECORATIVE_FIELD_NAME,
+        'type'          => 'true_false',
+        'instructions'  => 'Markera om bilden bara är utsmyckning och inte tillför någon information. '
+            . 'Bilden visas då med tom alt-text (alt="") så att skärmläsare hoppar över den, '
+            . 'och alt-text i mediabiblioteket krävs inte.',
+        'required'      => 0,
+        'default_value' => 0,
+        'ui'            => 1,
+        'ui_on_text'    => 'Ja',
+        'ui_off_text'   => 'Nej',
+        'parent'        => SATER_A11Y_MOD_IMAGE_GROUP_KEY,
+    ]);
+}
+
+/**
+ * Whether the "Dekorativ bild" toggle is ticked in the submitted ACF form.
+ */
+function sater_a11y_decorative_image_posted(): bool
+{
+    $acf = $_POST['acf'] ?? null;
+    if (!is_array($acf)) {
+        return false;
+    }
+
+    return !empty($acf[SATER_A11Y_MOD_IMAGE_DECORATIVE_FIELD_KEY]);
+}
+
+/**
+ * Skip Municipio's alt text requirement for decorative Bild module images.
+ *
+ * Runs on the key-specific hook, which ACF applies after the type=image hook
+ * used by Municipio\Admin\Acf\ImageAltTextValidation.
+ *
+ * @param bool|string $valid
+ * @param mixed $value
+ * @param array<string, mixed> $field
+ * @param string $input
+ * @return bool|string
+ */
+function sater_a11y_skip_decorative_module_image_alt_validation($valid, $value, $field, $input)
+{
+    if ($valid === true || !sater_a11y_decorative_image_posted()) {
+        return $valid;
+    }
+
+    // Only lift the alt text error; keep e.g. "required" when no image is chosen.
+    if (empty($value)) {
+        return $valid;
+    }
+
+    return true;
+}
+
+/**
+ * Remember whether the Bild module about to render is decorative.
+ *
+ * @param array<string, mixed> $data
+ * @return array<string, mixed>
+ */
+function sater_a11y_flag_decorative_module_image(array $data): array
+{
+    $moduleId = (int) ($data['ID'] ?? $data['id'] ?? 0);
+
+    $GLOBALS['sater_a11y_decorative_module_image'] = $moduleId > 0
+        && function_exists('get_field')
+        && (bool) get_field(SATER_A11Y_MOD_IMAGE_DECORATIVE_FIELD_NAME, $moduleId);
+
+    return $data;
+}
+
+/**
+ * Mark the image of a decorative Bild module so it renders with alt="" and
+ * without the "Alt text is missing" flag.
+ *
+ * @param array<string, mixed> $data
+ * @return array<string, mixed>
+ */
+function sater_a11y_mark_decorative_module_image(array $data): array
+{
+    if (empty($GLOBALS['sater_a11y_decorative_module_image'])
+        || !sater_a11y_image_has_context($data, 'module.image')
+    ) {
+        return $data;
+    }
+
+    $GLOBALS['sater_a11y_decorative_module_image'] = false;
+
+    $data['alt'] = '';
+    $data['context'] = array_merge((array) ($data['context'] ?? []), [SATER_A11Y_DECORATIVE_IMAGE_CONTEXT]);
+    // Reuses the decorative card handling: alt is not refilled from the media
+    // library and data-a11y-error is removed.
+    $data['attributeList']['data-decorative-card-image'] = 'true';
 
     return $data;
 }
