@@ -22,4 +22,5 @@ Accordion modules use the same Blade markup as **Inlägg → Expandable list** (
 ## Performance
 
 - Icon choices build once per admin request (not per repeater row).
+- `box_icon` loads choices via AJAX (`ajax => 1`, paginated search on icon name), so rows render only the selected icon instead of ~3 500 options each.
 - Does not register `box_icon` with Municipio `PrefillIconChoice`.
